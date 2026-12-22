@@ -25,3 +25,6 @@ Thumbs.db
 ### 편집기 ###
 .vscode/
 .idea/
+
+### 지금 영업 중인 backend 표시. 배포 스크립트가 서버에서 만든다 ###
+infra/gateway/active/

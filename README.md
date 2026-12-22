@@ -8,17 +8,21 @@
 
 ## 배포 방식
 
-- 서버에서 빌드하지 않는다. 앱 저장소 CI가 GHCR에 올린 이미지를 받아 `docker compose pull`, `docker compose up -d`로 띄운다.
+- 서버에서 빌드하지 않는다. 앱 저장소 CI가 GHCR에 올린 이미지를 받아 띄운다.
+- backend는 자리가 두 개(`backend-blue`, `backend-green`)이고 평소에는 하나만 떠 있다. 배포할 때 쉬는 자리에 새 버전을 먼저 띄우고,
+  준비되면 `gateway`(nginx)가 요청을 새 쪽으로 보낸 뒤 이전 쪽을 내린다. 그래서 배포 중에도 API가 끊기지 않는다(#42).
 - 배포할 버전은 `release.env`에 적는다. 이 파일을 바꾸는 PR이 `main`에 병합되면 GitHub Actions가 서버에 배포한다('운영 > 자동 배포').
-- 앱센터 공용 서버 표준을 따른다. frontend와 스토리지는 127.0.0.1에만 포트를 열고, 공용 [Caddy](https://caddyserver.com/)가
+- 앱센터 공용 서버 표준을 따른다. gateway와 스토리지는 127.0.0.1에만 포트를 열고, 공용 [Caddy](https://caddyserver.com/)가
   도메인별로 연결한다. 도메인은 Cloudflare DNS에 등록한다.
 
 ```text
-compose.yaml                    # postgres, minio(Silo), backend, frontend
+compose.yaml                    # postgres, minio(Silo), backend(blue·green), frontend, gateway
 release.env                     # 배포할 backend·frontend 이미지 버전(sha 태그)
 .env.example                    # cp .env.example .env 후 채운다
 scripts/                        # 배포 스크립트(서버용), 배포 버전 검사(CI용)
 infra/postgres/postgresql.conf  # 운영용 PostgreSQL 설정
+infra/gateway/conf.d/           # 요청을 backend와 frontend로 나누는 nginx 설정
+infra/gateway/active/           # 지금 영업 중인 backend 표시(배포 스크립트가 서버에서 만든다. 커밋 안 됨)
 secrets/                        # firebase-service-account.json 등(커밋 금지)
 ```
 
@@ -28,7 +32,7 @@ secrets/                        # firebase-service-account.json 등(커밋 금�
 
 - CPU x86_64(`uname -m`). CI가 amd64 이미지만 만든다.
 - Docker Engine과 Compose V2(`docker compose version`). `docker-compose`(V1)는 쓰지 않는다.
-- 메모리는 컨테이너 상한 합이 약 2GB(postgres 512m, minio 512m, backend 1g)다. OS와 Caddy 몫, DB·업로드·이미지·로그용 디스크를 여유 있게 둔다.
+- 메모리는 컨테이너 상한 합이 약 2GB(postgres 512m, minio 512m, backend 1g)다. 배포하는 동안에는 backend가 두 개 떠서 1GB가 더 필요하다. OS와 Caddy 몫, DB·업로드·이미지·로그용 디스크를 여유 있게 둔다.
 - `git`, `openssl`, 공용 Caddyfile(`/etc/caddy/Caddyfile`)을 고칠 SSH 권한.
 
 ### 2. 호스트네임
@@ -102,9 +106,12 @@ vi .env   # 아래 필수값을 채운다
 cp /path/to/firebase-service-account.json secrets/
 chmod 644 secrets/firebase-service-account.json   # 컨테이너는 non-root(spring)로 읽는다
 
-docker compose pull
-docker compose up -d
-docker compose ps   # 4개 서비스가 모두 healthy면 된다
+# 처음에는 blue 자리에 띄운다. 이후 배포는 scripts/server-deploy.sh가 자리를 번갈아 쓴다
+mkdir -p infra/gateway/active
+echo 'set $backend_origin http://backend-blue:8080;' > infra/gateway/active/backend.conf
+docker compose --profile blue pull
+docker compose --profile blue up -d
+docker compose --profile blue ps   # 5개 서비스가 모두 healthy면 된다
 ```
 
 ### `.env` 필수값
@@ -120,7 +127,7 @@ docker compose ps   # 4개 서비스가 모두 healthy면 된다
 | `CORS_ALLOWED_ORIGINS` | 예: `https://memorin.inuappcenter.kr` | 로그인 같은 POST와 WebSocket이 403 |
 
 - 비밀값에 기본값을 두지 않은 것은 공개 저장소라 기본값이 곧 공개 값이 되기 때문이다.
-- backend가 뜨지 않으면 frontend도 뜨지 않는다.
+- backend가 뜨지 않아도 화면은 열리지만 API가 502로 실패한다.
 - 브라우저 푸시는 `WEB_PUSH_ENABLED=true`와 VAPID 키 두 개(`npx web-push generate-vapid-keys`)를 채운다.
 - 운영 중에 `POSTGRES_PASSWORD`를 바꿀 때는 '운영 > DB 비밀번호 바꾸기'를 따른다.
 
@@ -128,7 +135,7 @@ docker compose ps   # 4개 서비스가 모두 healthy면 된다
 
 호스트네임이 바뀌었다면 확정된 이름으로 바꿔 쓴다.
 
-1. `docker compose ps`가 모두 `healthy`. `dependency failed to start`면 `docker compose logs backend`부터 본다.
+1. `docker ps --filter name=memorin_`가 모두 `healthy`. 아니면 `docker logs memorin_backend_blue`(또는 `_green`)부터 본다.
 2. `curl -fsS https://memorin.inuappcenter.kr/api/health`에 `"status":"UP"`(DB 연결까지 확인).
 3. `curl -fsS https://memorin-storage.inuappcenter.kr/minio/health/live`가 오류 없이 끝난다.
 4. 웹에서 회원가입·로그인. 403이면 `CORS_ALLOWED_ORIGINS`를 본다.
@@ -151,18 +158,36 @@ docker compose ps   # 4개 서비스가 모두 healthy면 된다
    - 제목 예: `chore: backend 4277318, frontend fa7445f 배포`
    - CI의 `배포 버전 검사`가 형식과 GHCR에 이미지가 있는지 확인한다.
 3. PR을 병합하면 `배포` 워크플로가 실행된다. Actions 탭에서 결과를 본다.
-   - 서버에서: `main`으로 갱신 → `release.env` 값을 `.env`에 반영 → DB 백업 → `docker compose pull`, `up -d` → 헬스체크
+   - 서버에서: `main`으로 갱신 → `release.env` 값을 `.env`에 반영 → DB 백업 → 이미지 받기 → 쉬는 자리에 새 backend 띄우기 → 준비되면 gateway 전환 → 이전 backend 내리기 → 헬스체크
+   - 새 backend가 준비되지 않으면 요청을 넘기지 않고 실패로 끝난다. 이전 버전이 계속 서비스한다.
    - 이어서 외부에서 `https://memorin.inuappcenter.kr/api/health`를 확인한다.
 4. 실패하면 Actions 로그의 실패 단계를 보고, 서버의 `~/memorin-deploy.log`에서 자세한 내용을 확인한다.
    - 공개 저장소라 Actions 로그에는 단계와 결과만 남긴다.
 
 `compose.yaml`, `infra/`가 바뀐 PR(Dependabot의 postgres·Silo 업데이트 포함)도 병합하면 배포된다.
-postgres·minio 컨테이너가 다시 만들어질 수 있으니 이용이 적은 시간에 병합한다.
+postgres·minio·gateway 컨테이너가 다시 만들어지면 그동안 끊기니 이용이 적은 시간에 병합한다.
+frontend가 바뀌는 배포는 화면이 1초 안쪽으로 끊길 수 있다(API는 끊기지 않는다).
+전환하는 동안 이전 버전과 새 버전이 같은 DB를 함께 쓴다. 이전 버전이 쓰는 컬럼을 지우거나 이름을 바꾸는 마이그레이션은
+두 번에 나눠 배포한다(먼저 새 구조를 추가하고, 다음 배포에서 옛 구조를 지운다).
 같은 커밋을 다시 배포하려면 Actions 탭에서 `배포` 워크플로를 수동 실행(Run workflow)한다.
 
 **롤백**은 `release.env`를 이전 값으로 되돌리는 PR(직전 배포 PR의 Revert)을 병합한다.
 DB 마이그레이션이 들어간 릴리스는 이미지만 되돌려 복구되지 않을 수 있다. backend 담당자와 먼저 확인하고,
 필요하면 배포 직전 백업(`~/memorin-backups/pre-deploy-*.dump`, 최근 10개 보관)으로 복원한다.
+
+#### backend 자리를 나누기 전 구성에서 옮길 때 (한 번)
+
+**`compose.yaml`을 병합하기 전에 서버의 배포 스크립트를 먼저 새로 설치한다.** 예전 스크립트는 backend 자리를 몰라서,
+새 `compose.yaml`과 함께 실행되면 gateway가 뜨지 못해 사이트가 멈춘다.
+
+```sh
+# 서버에서. 새 스크립트를 내용 확인 후 설치한다(<브랜치>는 이 변경이 있는 브랜치)
+cd ~/memorIN-deploy && git fetch origin
+git show origin/<브랜치>:scripts/server-deploy.sh > /tmp/memorin-deploy.new
+install -m 700 /tmp/memorin-deploy.new ~/bin/memorin-deploy.sh && rm /tmp/memorin-deploy.new
+```
+
+설치한 뒤 병합하기 전에는 배포하지 않는다. 바깥 포트가 frontend에서 gateway로 옮겨 가는 첫 배포에서는 1초쯤 끊긴다.
 
 #### 서버 준비 (처음 한 번)
 
@@ -201,13 +226,11 @@ GitHub 저장소 Settings → Environments → `production`을 만들고 Environ
 자동 배포를 쓸 수 없을 때만 서버에서 직접 한다. 먼저 실행 중인 이미지의 커밋 해시를 적어 두고(롤백용) 백업한다.
 
 ```sh
-docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' memorin_backend memorin_frontend
-git pull                # compose.yaml, .env.example 변경
-docker compose pull     # 앱만 올릴 때는 docker compose pull backend frontend
-docker compose up -d
+docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' $(docker ps -q --filter name=memorin_backend --filter name=memorin_frontend)
+~/bin/memorin-deploy.sh   # main과 release.env 기준으로 배포한다. 자동 배포와 같은 스크립트다
 ```
 
-- `git pull` 뒤 `.env.example`에 새 필수값이 생겼는지 `.env`와 비교한다.
+- 배포 전에 `.env.example`에 새 필수값이 생겼는지 `.env`와 비교한다.
 - `.env`의 `BACKEND_TAG`, `FRONTEND_TAG`는 자동 배포가 `release.env` 값으로 덮어쓴다. 손으로 바꿨다면 다음 배포 PR에 같은 값을 반영한다.
 - Silo는 버전을 고정했다. 올릴 때는 [보안 권고](https://silo.pgsty.com/about/security-advisories/)와 릴리스 노트를 보고 `compose.yaml`의
   태그와 digest(`docker buildx imagetools inspect docker.io/pgsty/silo:<태그>`)를 함께 바꾼다. 헬스체크가 `mc`를 쓰므로 `-distroless` 이미지는 쓰지 않는다.
@@ -219,9 +242,11 @@ docker compose up -d
 
 ```sh
 # .env의 BACKEND_TAG(또는 FRONTEND_TAG)를 sha-<커밋 해시 40자>로 바꾼 뒤
-docker compose up -d backend   # 또는 frontend
+cat infra/gateway/active/backend.conf                    # 지금 영업 중인 자리 확인(blue 또는 green)
+docker compose --profile blue up -d backend-blue         # 영업 중인 자리 이름으로. frontend는 docker compose up -d frontend
 ```
 
+- 이 방법은 영업 중인 backend를 바로 바꾸므로 몇 초 끊긴다.
 - 해시는 업데이트 전에 적어 둔 값이나 GitHub 조직 Packages 화면의 태그를 쓴다. 짧은 해시 태그는 없다.
 - DB 마이그레이션이 들어간 릴리스는 이미지만 되돌려 복구되지 않을 수 있다. backend 담당자와 먼저 확인하고 필요하면 백업으로 복원한다.
 - API 형식이 바뀐 릴리스는 backend와 frontend를 같은 시점 태그로 함께 되돌린다.
@@ -236,7 +261,7 @@ docker compose exec postgres psql -U memorin_user -d memorin_db   # 기본값을
 ```
 
 psql에서 `\password memorin_user`로 바꾼다. `ALTER USER ... PASSWORD`는 `log_statement = 'ddl'` 때문에 로그에 평문이 남으니 쓰지 않는다.
-그다음 `.env`를 같은 값으로 고치고 `docker compose up -d`.
+그다음 `.env`를 같은 값으로 고치고 `~/bin/memorin-deploy.sh`를 실행한다.
 
 ### 백업
 
